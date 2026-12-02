@@ -288,6 +288,14 @@ function saveCfg(){ localStorage.setItem("walop_cfg",JSON.stringify(CFG)); const
 // ---------------- serial transport + protocol ----------------
 let port=null,reader=null,writer=null,keepReading=false,rxbuf="",seq=1;
 const pending=new Map(); const stats={tx:0,ack:0,nak:0,to:0};
+// ---- liveness watchdog (detects Arduino reset / power loss / unplugged) ----
+let lastRxBadge=0;        // performance.now() of the last valid line received from the board
+let missedPings=0;        // consecutive PINGs with no ACK
+let watchdogTimer=null;   // interval that runs healthCheck() while connected
+let connectionId=0;       // bumped on every connect/disconnect so stale async work is ignored
+let lostNoticed=false;    // avoid duplicate "connection lost" handling
+const PING_MS=2000;       // health-check period
+const MAX_MISSED=2;       // declare the board gone after this many missed PING replies
 function xorsum(s){let c=0;for(let i=0;i<s.length;i++)c^=s.charCodeAt(i)&0xFF;return c;}
 function hex2(v){return v.toString(16).toUpperCase().padStart(2,"0");}
 function frame(b){return b+"*"+hex2(xorsum(b));}
@@ -317,6 +325,7 @@ function cmd(body,opts){return send(body,opts).catch(e=>{logLine("nak","  ! "+bo
 function handleLine(line){
   const v=verify(line);
   if(!v.ok){logLine("nak","« [BAD CRC] "+line);return;}
+  lastRxBadge=performance.now(); missedPings=0;   // board is alive — feed the watchdog
   const p=v.body.split(","),kind=p[0];
   if(kind==="ACK"||kind==="NAK"||kind==="DATA"){
     const s=parseInt(p[1],10),rec=pending.get(s);
@@ -345,6 +354,80 @@ function applyEvent(p){
   else if(type==="DONE"){const m=+p[1]-1;setStatus(m,{status:1,pos:+p[2]});moveDone(m,"DONE");}
   else if(type==="FAULT"){const m=+p[1]-1;flash(m,"FAULT");setStatus(m,{status:5});moveDone(m,"FAULT");}
   else if(type==="ESTOP"){for(let m=0;m<NUM;m++)setStatus(m,{status:0});hideBusy();}
+  else if(type==="BOOT"){onBoardReboot();}
+}
+
+// ---------------- liveness watchdog / connection-loss handling ----------------
+// If the Arduino is reset, unplugged or loses power, the browser's serial port may
+// STAY OPEN (many USB-serial adapters keep DTR asserted), so no error event fires.
+// We detect it actively instead:
+//   1) every PING_MS we send a PING; MAX_MISSED unanswered PINGs => board is gone
+//   2) some adapters DO raise "disconnect" — handled below as well
+//   3) if the board reboots but the port stays open, it emits EVT,BOOT — handled there
+async function healthCheck(){
+  if(!writer) return;
+  try{ await send("PING",{retries:0,timeout:PING_MS-200}); }
+  catch(e){
+    missedPings++;
+    logLine("sys",`… health ping ${missedPings}/${MAX_MISSED} unanswered`);
+    if(missedPings>=MAX_MISSED) onConnectionLost("board not responding (reset / power loss / unplugged)");
+  }
+}
+function startWatchdog(){ stopWatchdog(); lastRxBadge=performance.now(); missedPings=0; lostNoticed=false;
+  watchdogTimer=setInterval(healthCheck,PING_MS); }
+function stopWatchdog(){ if(watchdogTimer)clearInterval(watchdogTimer); watchdogTimer=null; }
+
+function onBoardReboot(){
+  // Board came back after a reset while the port stayed open: everything we
+  // believed about motor state is stale. Wipe UI state, then resync from the board.
+  logLine("evt","— board reboot detected (EVT,BOOT): clearing stale state —");
+  resetAllState();
+  const cid=connectionId;
+  (async()=>{
+    await cmd("STATALL").catch(()=>{}); for(let m=1;m<=NUM;m++) await cmd("SENS,"+m).catch(()=>{});
+    if(cid!==connectionId) return;
+    logLine("sys","— state resynced after reboot —");
+  })();
+}
+function resetAllState(){
+  hideBusy();
+  livePos.fill(0);
+  for(let m=0;m<NUM;m++){ setStatus(m,{status:0}); setSensors(m,[false,false,false]); }
+  for(let r=0;r<NUM;r++) setRelay(r,false);
+  $("#cw1Cur").textContent="—"; $("#cw2Cur").textContent="—";
+  document.querySelectorAll('input[name="imode"]').forEach(r=>r.checked=false);
+  $("#hwpSel").disabled=true;
+  $("#pingRes").textContent="—"; $("#pingRes").className="stat";
+  $("#ledState").textContent="—";
+  $("#aliveTxt").textContent="Use Ping / LED to confirm the Arduino is responding.";
+}
+async function onConnectionLost(reason){
+  if(lostNoticed) return; lostNoticed=true;
+  logLine("nak","✗ CONNECTION LOST: "+reason);
+  stopPolling(); stopWatchdog();
+  hideBusy();                       // never leave a "moving…" overlay on a dead link
+  resetAllState();                  // clear stale positions / lamps / status dots
+  // reject everything still waiting on the board
+  for(const [,rec] of pending){ clearTimeout(rec.timer); try{rec.reject(new Error("connection lost"));}catch(e){} }
+  pending.clear();
+  // close the port so the user must consciously reconnect once the board is back
+  keepReading=false;
+  try{await reader?.cancel();}catch{}
+  try{writer?.releaseLock();}catch{}
+  try{await port?.close();}catch{}
+  port=writer=reader=null;
+  setConn(false);
+  $("#connTxt").textContent="Disconnected (board lost)";
+  alert("Connection to the Arduino was lost ("+reason+").\nAll motion state has been cleared — press Connect again when the board is back.");
+}
+if("serial" in navigator){
+  navigator.serial.addEventListener("connect",e=>{
+    // board flashed/reset and the adapter re-enumerated: mark stale immediately
+    if(!port){ logLine("sys","— USB serial device appeared (board reset?) —"); }
+  });
+  navigator.serial.addEventListener("disconnect",e=>{
+    if(port && e.target===port) onConnectionLost("USB serial device removed");
+  });
 }
 
 async function connect(){
@@ -352,20 +435,34 @@ async function connect(){
   try{
     port=await navigator.serial.requestPort();
     await port.open({baudRate:+$("#baud").value});
+    connectionId++; resetAllState();          // fresh session: never inherit stale state
     writer=port.writable.getWriter(); keepReading=true; readLoop(); setConn(true);
     logLine("sys","— port opened @ "+$("#baud").value+" —");
-    await cmd("PING").catch(()=>{}); await cmd("ID").catch(()=>{}); await cmd("LED").catch(()=>{});
+    // Handshake: the board MUST prove it is alive before we show "Connected".
+    // A board that is resetting/booting won't ACK -> we tear the session down.
+    let alive=false;
+    try{ await send("PING",{retries:2,timeout:1500}); alive=true; }catch(e){}
+    if(!alive){ onConnectionLost("handshake failed — board did not answer PING (resetting or wrong firmware/baud)"); return; }
+    const cid=connectionId;
+    await cmd("ID").catch(()=>{}); await cmd("LED").catch(()=>{});
     await cmd("STATALL").catch(()=>{}); for(let m=1;m<=NUM;m++) await cmd("SENS,"+m).catch(()=>{});
-    startPolling();
+    if(cid!==connectionId) return;            // disconnected while we were syncing
+    startPolling(); startWatchdog();
   }catch(e){logLine("nak","connect failed: "+e.message);}
 }
-async function readLoop(){
-  reader=port.readable.getReader(); const dec=new TextDecoder();
-  try{ while(keepReading){ const{value,done}=await reader.read(); if(done)break; rxbuf+=dec.decode(value,{stream:true});
-    let nl; while((nl=rxbuf.indexOf("\n"))>=0){let line=rxbuf.slice(0,nl).replace(/\r$/,"");rxbuf=rxbuf.slice(nl+1);if(line.length)handleLine(line);} } }
-  catch(e){logLine("nak","read error: "+e.message);} finally{try{reader.releaseLock();}catch{}}
+function readError(e){
+  // the port itself failed (unplug, adapter dropped, device busy) — treat as lost link
+  logLine("nak","read error: "+(e&&e.message||e));
+  onConnectionLost("serial port error: "+(e&&e.message||"read failure"));
 }
-async function disconnect(){ stopPolling();keepReading=false;try{await reader?.cancel();}catch{}try{writer?.releaseLock();}catch{}try{await port?.close();}catch{} port=writer=reader=null;setConn(false);logLine("sys","— disconnected —"); }
+async function readLoop(){
+  const cid=connectionId;
+  reader=port.readable.getReader(); const dec=new TextDecoder();
+  try{ while(keepReading && cid===connectionId){ const{value,done}=await reader.read(); if(done)break; rxbuf+=dec.decode(value,{stream:true});
+    let nl; while((nl=rxbuf.indexOf("\n"))>=0){let line=rxbuf.slice(0,nl).replace(/\r$/,"");rxbuf=rxbuf.slice(nl+1);if(line.length)handleLine(line);} } }
+  catch(e){ if(cid===connectionId) readError(e); } finally{try{reader.releaseLock();}catch{}}
+}
+async function disconnect(){ connectionId++; stopPolling(); stopWatchdog(); keepReading=false;try{await reader?.cancel();}catch{}try{writer?.releaseLock();}catch{}try{await port?.close();}catch{} port=writer=reader=null;setConn(false);resetAllState();logLine("sys","— disconnected —"); }
 function setConn(on){$("#connDot").classList.toggle("on",on);$("#connTxt").textContent=on?"Connected":"Disconnected";$("#btnConnect").disabled=on;$("#btnDisconnect").disabled=!on;}
 let pollTimer=null;
 function startPolling(){stopPolling();pollTimer=setInterval(()=>{if(writer)cmd("STATALL",{retries:0,timeout:800}).catch(()=>{});},1000);}
