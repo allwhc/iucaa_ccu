@@ -1,0 +1,3 @@
+# Netlify: serve the static UI. index.html is the site root.
+[build]
+  publish = "."

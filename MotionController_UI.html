@@ -76,6 +76,10 @@
   .pbar-in.done{width:100%!important;animation:none;background:var(--ok)}
   @keyframes march{0%{margin-left:-40%}100%{margin-left:100%}}
   .pingok{color:var(--ok)} .pingbad{color:var(--err)}
+  #toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);z-index:60;
+    background:var(--err);color:#fff;padding:10px 16px;border-radius:9px;font-size:13px;font-weight:600;
+    box-shadow:0 6px 20px #0008;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s}
+  #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
   table.asg{border-collapse:collapse;width:100%;font-size:12px}
   table.asg th,table.asg td{border:1px solid var(--line);padding:4px 6px;text-align:left}
   table.asg th{background:var(--panel2);color:var(--mut)}
@@ -255,6 +259,8 @@
   </div>
 </section>
 
+<div id="toast"></div>
+
 <div id="busy">
   <div class="spin"></div>
   <div id="busyTxt">Moving…</div>
@@ -287,15 +293,12 @@ function saveCfg(){ localStorage.setItem("walop_cfg",JSON.stringify(CFG)); const
 
 // ---------------- serial transport + protocol ----------------
 let port=null,reader=null,writer=null,keepReading=false,rxbuf="",seq=1;
+let linkUp=false;                 // true only while the board is actually answering
+let lastRxMs=0;                   // timestamp of the last valid frame received
+let wdTimer=null;                 // heartbeat watchdog
+const LINK_TIMEOUT_MS=3500;       // no valid reply for this long -> link considered dead
 const pending=new Map(); const stats={tx:0,ack:0,nak:0,to:0};
-// ---- liveness watchdog (detects Arduino reset / power loss / unplugged) ----
-let lastRxBadge=0;        // performance.now() of the last valid line received from the board
-let missedPings=0;        // consecutive PINGs with no ACK
-let watchdogTimer=null;   // interval that runs healthCheck() while connected
-let connectionId=0;       // bumped on every connect/disconnect so stale async work is ignored
-let lostNoticed=false;    // avoid duplicate "connection lost" handling
-const PING_MS=2000;       // health-check period
-const MAX_MISSED=2;       // declare the board gone after this many missed PING replies
+function isConnected(){ return linkUp && !!writer; }
 function xorsum(s){let c=0;for(let i=0;i<s.length;i++)c^=s.charCodeAt(i)&0xFF;return c;}
 function hex2(v){return v.toString(16).toUpperCase().padStart(2,"0");}
 function frame(b){return b+"*"+hex2(xorsum(b));}
@@ -303,14 +306,18 @@ function verify(l){const i=l.lastIndexOf("*");if(i<0)return{ok:false,body:l};con
 function logLine(cls,txt){const d=el("div","le "+cls,escapeHtml(txt));$("#log").appendChild(d);if($("#autoscroll").checked)$("#log").scrollTop=$("#log").scrollHeight;while($("#log").childElementCount>2000)$("#log").removeChild($("#log").firstChild);}
 function refreshStats(){$("#stats").textContent=`tx ${stats.tx} · ack ${stats.ack} · nak ${stats.nak} · to ${stats.to}`;}
 
-function send(body,{timeout=1500,retries=2}={}){
+function send(body,{timeout=1500,retries=2,allowWhenDown=false}={}){
   return new Promise((resolve,reject)=>{
+    if(!writer || (!linkUp && !allowWhenDown)){ reject(new Error("not connected")); return; }
     const s=seq; seq=(seq%65535)+1;
     const line=frame(`${s},${body}`);
     const rec={resolve,reject,tries:0,line,s,timeout,retries,data:[]};
     const fire=()=>{
       if(!writer){reject(new Error("not connected"));return;}
-      rec.tries++; writer.write(new TextEncoder().encode(line+"\n")); stats.tx++; refreshStats();
+      rec.tries++;
+      try{ writer.write(new TextEncoder().encode(line+"\n")); }
+      catch(e){ pending.delete(s); logLine("nak","✗ write failed: "+e.message); onLinkLost("write error"); reject(e); return; }
+      stats.tx++; refreshStats();
       logLine("tx","» "+line+(rec.tries>1?`  (retry ${rec.tries-1})`:""));
       rec.timer=setTimeout(()=>{
         if(rec.tries<=rec.retries){logLine("sys",`… timeout seq ${s}, retrying`);fire();}
@@ -320,12 +327,15 @@ function send(body,{timeout=1500,retries=2}={}){
     pending.set(s,rec); fire();
   });
 }
-function cmd(body,opts){return send(body,opts).catch(e=>{logLine("nak","  ! "+body+" → "+e.message);throw e;});}
+function cmd(body,opts){return send(body,opts).catch(e=>{
+  if(e.message==="not connected") toast("Not connected — connect to the controller first");
+  logLine("nak","  ! "+body+" → "+e.message); throw e;});}
 
 function handleLine(line){
   const v=verify(line);
   if(!v.ok){logLine("nak","« [BAD CRC] "+line);return;}
-  lastRxBadge=performance.now(); missedPings=0;   // board is alive — feed the watchdog
+  lastRxMs=performance.now();            // proof the board is alive
+  if(!linkUp) markLinkUp();              // first valid frame after (re)connect
   const p=v.body.split(","),kind=p[0];
   if(kind==="ACK"||kind==="NAK"||kind==="DATA"){
     const s=parseInt(p[1],10),rec=pending.get(s);
@@ -354,80 +364,6 @@ function applyEvent(p){
   else if(type==="DONE"){const m=+p[1]-1;setStatus(m,{status:1,pos:+p[2]});moveDone(m,"DONE");}
   else if(type==="FAULT"){const m=+p[1]-1;flash(m,"FAULT");setStatus(m,{status:5});moveDone(m,"FAULT");}
   else if(type==="ESTOP"){for(let m=0;m<NUM;m++)setStatus(m,{status:0});hideBusy();}
-  else if(type==="BOOT"){onBoardReboot();}
-}
-
-// ---------------- liveness watchdog / connection-loss handling ----------------
-// If the Arduino is reset, unplugged or loses power, the browser's serial port may
-// STAY OPEN (many USB-serial adapters keep DTR asserted), so no error event fires.
-// We detect it actively instead:
-//   1) every PING_MS we send a PING; MAX_MISSED unanswered PINGs => board is gone
-//   2) some adapters DO raise "disconnect" — handled below as well
-//   3) if the board reboots but the port stays open, it emits EVT,BOOT — handled there
-async function healthCheck(){
-  if(!writer) return;
-  try{ await send("PING",{retries:0,timeout:PING_MS-200}); }
-  catch(e){
-    missedPings++;
-    logLine("sys",`… health ping ${missedPings}/${MAX_MISSED} unanswered`);
-    if(missedPings>=MAX_MISSED) onConnectionLost("board not responding (reset / power loss / unplugged)");
-  }
-}
-function startWatchdog(){ stopWatchdog(); lastRxBadge=performance.now(); missedPings=0; lostNoticed=false;
-  watchdogTimer=setInterval(healthCheck,PING_MS); }
-function stopWatchdog(){ if(watchdogTimer)clearInterval(watchdogTimer); watchdogTimer=null; }
-
-function onBoardReboot(){
-  // Board came back after a reset while the port stayed open: everything we
-  // believed about motor state is stale. Wipe UI state, then resync from the board.
-  logLine("evt","— board reboot detected (EVT,BOOT): clearing stale state —");
-  resetAllState();
-  const cid=connectionId;
-  (async()=>{
-    await cmd("STATALL").catch(()=>{}); for(let m=1;m<=NUM;m++) await cmd("SENS,"+m).catch(()=>{});
-    if(cid!==connectionId) return;
-    logLine("sys","— state resynced after reboot —");
-  })();
-}
-function resetAllState(){
-  hideBusy();
-  livePos.fill(0);
-  for(let m=0;m<NUM;m++){ setStatus(m,{status:0}); setSensors(m,[false,false,false]); }
-  for(let r=0;r<NUM;r++) setRelay(r,false);
-  $("#cw1Cur").textContent="—"; $("#cw2Cur").textContent="—";
-  document.querySelectorAll('input[name="imode"]').forEach(r=>r.checked=false);
-  $("#hwpSel").disabled=true;
-  $("#pingRes").textContent="—"; $("#pingRes").className="stat";
-  $("#ledState").textContent="—";
-  $("#aliveTxt").textContent="Use Ping / LED to confirm the Arduino is responding.";
-}
-async function onConnectionLost(reason){
-  if(lostNoticed) return; lostNoticed=true;
-  logLine("nak","✗ CONNECTION LOST: "+reason);
-  stopPolling(); stopWatchdog();
-  hideBusy();                       // never leave a "moving…" overlay on a dead link
-  resetAllState();                  // clear stale positions / lamps / status dots
-  // reject everything still waiting on the board
-  for(const [,rec] of pending){ clearTimeout(rec.timer); try{rec.reject(new Error("connection lost"));}catch(e){} }
-  pending.clear();
-  // close the port so the user must consciously reconnect once the board is back
-  keepReading=false;
-  try{await reader?.cancel();}catch{}
-  try{writer?.releaseLock();}catch{}
-  try{await port?.close();}catch{}
-  port=writer=reader=null;
-  setConn(false);
-  $("#connTxt").textContent="Disconnected (board lost)";
-  alert("Connection to the Arduino was lost ("+reason+").\nAll motion state has been cleared — press Connect again when the board is back.");
-}
-if("serial" in navigator){
-  navigator.serial.addEventListener("connect",e=>{
-    // board flashed/reset and the adapter re-enumerated: mark stale immediately
-    if(!port){ logLine("sys","— USB serial device appeared (board reset?) —"); }
-  });
-  navigator.serial.addEventListener("disconnect",e=>{
-    if(port && e.target===port) onConnectionLost("USB serial device removed");
-  });
 }
 
 async function connect(){
@@ -435,38 +371,70 @@ async function connect(){
   try{
     port=await navigator.serial.requestPort();
     await port.open({baudRate:+$("#baud").value});
-    connectionId++; resetAllState();          // fresh session: never inherit stale state
-    writer=port.writable.getWriter(); keepReading=true; readLoop(); setConn(true);
-    logLine("sys","— port opened @ "+$("#baud").value+" —");
-    // Handshake: the board MUST prove it is alive before we show "Connected".
-    // A board that is resetting/booting won't ACK -> we tear the session down.
-    let alive=false;
-    try{ await send("PING",{retries:2,timeout:1500}); alive=true; }catch(e){}
-    if(!alive){ onConnectionLost("handshake failed — board did not answer PING (resetting or wrong firmware/baud)"); return; }
-    const cid=connectionId;
+    writer=port.writable.getWriter(); keepReading=true; linkUp=false; rxbuf="";
+    readLoop();                              // start listening
+    setConnUI("opening");
+    logLine("sys","— port opened @ "+$("#baud").value+", verifying board… —");
+    // The port being open does NOT mean a board is answering. Require a PING reply.
+    let answered=false;
+    for(let attempt=1;attempt<=3 && !answered;attempt++){
+      try{ await send("PING",{retries:0,timeout:1200,allowWhenDown:true}); answered=true; }
+      catch(e){ logLine("sys","… no reply (try "+attempt+"/3)"); }
+    }
+    if(!answered){
+      logLine("nak","✗ port opened but no board responded — check power/baud/wiring/firmware.");
+      await closePort(); setConnUI("off"); return;
+    }
+    markLinkUp();                            // confirmed alive
     await cmd("ID").catch(()=>{}); await cmd("LED").catch(()=>{});
     await cmd("STATALL").catch(()=>{}); for(let m=1;m<=NUM;m++) await cmd("SENS,"+m).catch(()=>{});
-    if(cid!==connectionId) return;            // disconnected while we were syncing
     startPolling(); startWatchdog();
-  }catch(e){logLine("nak","connect failed: "+e.message);}
-}
-function readError(e){
-  // the port itself failed (unplug, adapter dropped, device busy) — treat as lost link
-  logLine("nak","read error: "+(e&&e.message||e));
-  onConnectionLost("serial port error: "+(e&&e.message||"read failure"));
+  }catch(e){ logLine("nak","connect failed: "+e.message); await closePort(); setConnUI("off"); }
 }
 async function readLoop(){
-  const cid=connectionId;
-  reader=port.readable.getReader(); const dec=new TextDecoder();
-  try{ while(keepReading && cid===connectionId){ const{value,done}=await reader.read(); if(done)break; rxbuf+=dec.decode(value,{stream:true});
-    let nl; while((nl=rxbuf.indexOf("\n"))>=0){let line=rxbuf.slice(0,nl).replace(/\r$/,"");rxbuf=rxbuf.slice(nl+1);if(line.length)handleLine(line);} } }
-  catch(e){ if(cid===connectionId) readError(e); } finally{try{reader.releaseLock();}catch{}}
+  try{
+    reader=port.readable.getReader(); const dec=new TextDecoder();
+    while(keepReading){
+      const{value,done}=await reader.read();
+      if(done)break;                         // stream closed (e.g. device unplugged/CDC reset)
+      rxbuf+=dec.decode(value,{stream:true});
+      let nl; while((nl=rxbuf.indexOf("\n"))>=0){let line=rxbuf.slice(0,nl).replace(/\r$/,"");rxbuf=rxbuf.slice(nl+1);if(line.length)handleLine(line);}
+    }
+  }catch(e){ logLine("nak","read error: "+e.message); }
+  finally{ try{reader.releaseLock();}catch{} if(keepReading) onLinkLost("stream closed"); }
 }
-async function disconnect(){ connectionId++; stopPolling(); stopWatchdog(); keepReading=false;try{await reader?.cancel();}catch{}try{writer?.releaseLock();}catch{}try{await port?.close();}catch{} port=writer=reader=null;setConn(false);resetAllState();logLine("sys","— disconnected —"); }
-function setConn(on){$("#connDot").classList.toggle("on",on);$("#connTxt").textContent=on?"Connected":"Disconnected";$("#btnConnect").disabled=on;$("#btnDisconnect").disabled=!on;}
+async function closePort(){ keepReading=false; try{await reader?.cancel();}catch{} try{writer?.releaseLock();}catch{} try{await port?.close();}catch{} port=writer=reader=null; }
+async function disconnect(){ stopPolling(); stopWatchdog(); linkUp=false; await closePort(); setConnUI("off"); logLine("sys","— disconnected —"); }
+
+// --- connection-state transitions ---
+function markLinkUp(){ linkUp=true; lastRxMs=performance.now(); setConnUI("on"); }
+function onLinkLost(reason){
+  if(!writer && !linkUp) { setConnUI("off"); return; }
+  linkUp=false; stopPolling(); stopWatchdog();
+  hideBusy();                               // clear any stale loading overlay
+  // reject anything still pending so callers don't hang
+  pending.forEach(r=>{clearTimeout(r.timer);try{r.reject(new Error("link lost"));}catch{}}); pending.clear();
+  logLine("nak","⚠ connection lost ("+(reason||"no response")+") — reconnect to continue.");
+  closePort(); setConnUI("off");
+}
+function setConnUI(state){ // "on" | "off" | "opening"
+  const dot=$("#connDot"), txt=$("#connTxt");
+  dot.classList.toggle("on", state==="on");
+  dot.style.background = state==="opening" ? "var(--warn)" : "";
+  txt.textContent = state==="on" ? "Connected" : state==="opening" ? "Verifying…" : "Disconnected";
+  $("#btnConnect").disabled = (state!=="off");
+  $("#btnDisconnect").disabled = (state==="off");
+}
 let pollTimer=null;
-function startPolling(){stopPolling();pollTimer=setInterval(()=>{if(writer)cmd("STATALL",{retries:0,timeout:800}).catch(()=>{});},1000);}
+function startPolling(){stopPolling();pollTimer=setInterval(()=>{if(isConnected())cmd("STATALL",{retries:0,timeout:800}).catch(()=>{});},1000);}
 function stopPolling(){if(pollTimer)clearInterval(pollTimer);pollTimer=null;}
+// Heartbeat watchdog: if no valid frame for LINK_TIMEOUT_MS, declare link dead
+// (catches a board reset / cable yank where the OS port stays nominally open).
+function startWatchdog(){ stopWatchdog(); wdTimer=setInterval(()=>{
+  if(!linkUp)return;
+  if(performance.now()-lastRxMs>LINK_TIMEOUT_MS) onLinkLost("no heartbeat");
+},1000); }
+function stopWatchdog(){ if(wdTimer)clearInterval(wdTimer); wdTimer=null; }
 
 // ---------------- busy overlay (wait for a motor's move) ----------------
 // Only active when Feedback mode (CFG.feedback) is ON. Shows an indeterminate
@@ -568,7 +536,7 @@ function buildRelaysTest(){
   const host=$("#relaysTest");host.innerHTML="";relayEls.length=0;
   for(let r=0;r<NUM;r++){
     const id=r+1,label=lampName(r);const b=el("button",null,label+": OFF");b.title="RLY"+id;let on=false;
-    b.onclick=()=>{on=!on;cmd("RLY,"+id+","+(on?1:0)).catch(()=>{});setRelay(r,on);};
+    b.onclick=()=>{const want=!on;cmd("RLY,"+id+","+(want?1:0)).then(()=>{on=want;setRelay(r,on);}).catch(()=>{});};
     host.appendChild(b);relayEls.push({b,set:s=>{on=s;b.textContent=lampName(r)+": "+(s?"ON":"OFF");b.classList.toggle("on",s);}});
   }
 }
@@ -576,15 +544,21 @@ function setRelay(r,on){relayEls[r]&&relayEls[r].set(on);lampEls[r]&&lampEls[r].
 function lampName(r){return (CFG.lamps[r]||("Relay"+(r+1)))+(r<5?" (230V)":" (LED)");}
 
 // ---------------- board test top buttons ----------------
-function requireConn(){if(!writer){logLine("nak","  ! not connected");return false;}return true;}
-$("#btnPing").onclick=async()=>{if(!requireConn())return;const t0=performance.now();
-  try{await send("PING",{retries:1,timeout:1200});const ms=Math.round(performance.now()-t0);
+let toastTimer=null;
+function toast(msg){ const t=$("#toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove("show"),2600); }
+function requireConn(){ if(!isConnected()){ toast("Not connected — connect to the controller first"); logLine("nak","  ! command blocked: not connected"); return false; } return true; }
+$("#btnPing").onclick=async()=>{
+  if(!writer){ toast("Open a COM port first (Connect)"); return; }
+  const t0=performance.now();
+  try{ await send("PING",{retries:1,timeout:1200,allowWhenDown:true});   // works even if link was marked down
+    const ms=Math.round(performance.now()-t0);
+    if(!linkUp){ markLinkUp(); startPolling(); startWatchdog(); }          // ping re-established the link
     $("#pingRes").textContent="OK · "+ms+" ms";$("#pingRes").className="stat pingok";$("#aliveTxt").textContent="Arduino responding ("+ms+" ms).";}
   catch(e){$("#pingRes").textContent="no reply";$("#pingRes").className="stat pingbad";$("#aliveTxt").textContent="No ACK — check port/baud/wiring/firmware.";}};
-const ledCmd=(v,l)=>{if(!requireConn())return;cmd("LED,"+v).catch(()=>{});$("#ledState").textContent=l;};
+const ledCmd=(v,l)=>{if(!requireConn())return;cmd("LED,"+v).then(()=>{$("#ledState").textContent=l;}).catch(()=>{});};
 $("#ledOff").onclick=()=>ledCmd(0,"off");$("#ledOn").onclick=()=>ledCmd(1,"ON (steady)");$("#ledBlink").onclick=()=>ledCmd(2,"blinking");
-$("#rlyAllOn").onclick=()=>{cmd("RLYALL,1").catch(()=>{});for(let r=0;r<NUM;r++)setRelay(r,true);};
-$("#rlyAllOff").onclick=()=>{cmd("RLYALL,0").catch(()=>{});for(let r=0;r<NUM;r++)setRelay(r,false);};
+$("#rlyAllOn").onclick=()=>{cmd("RLYALL,1").then(()=>{for(let r=0;r<NUM;r++)setRelay(r,true);}).catch(()=>{});};
+$("#rlyAllOff").onclick=()=>{cmd("RLYALL,0").then(()=>{for(let r=0;r<NUM;r++)setRelay(r,false);}).catch(()=>{});};
 $("#btnSave").onclick=()=>cmd("SAVE").catch(()=>{});
 $("#btnLoad").onclick=()=>cmd("LOAD").then(()=>cmd("STATALL")).catch(()=>{});
 $("#btnDefaults").onclick=()=>{if(confirm("Restore firmware defaults + overwrite EEPROM?"))cmd("DEFAULTS").then(()=>cmd("STATALL")).catch(()=>{});};
@@ -613,7 +587,7 @@ function rebuildUserScreen(){
     const id=r+1,row=el("div","lamp");
     row.innerHTML=`<span class="led"></span><span class="nm">${escapeHtml(CFG.lamps[r]||("Relay"+id))}</span><span class="stat">${r<5?"230 VAC":"5 VDC"}</span><span class="grow"></span><span class="stat state">OFF</span><button>ON</button>`;
     const led=row.querySelector(".led"),stt=row.querySelector(".state"),btn=row.querySelector("button");let on=false;
-    btn.onclick=()=>{on=!on;cmd("RLY,"+id+","+(on?1:0)).catch(()=>{});lampEls[r].set(on);};
+    btn.onclick=()=>{const want=!on;cmd("RLY,"+id+","+(want?1:0)).then(()=>{on=want;lampEls[r].set(on);}).catch(()=>{});};
     host.appendChild(row);
     lampEls.push({set:s=>{on=s;led.classList.toggle("on",s);stt.textContent=s?"ON":"OFF";btn.textContent=s?"OFF":"ON";btn.classList.toggle("on",s);}});
   }
@@ -636,7 +610,7 @@ document.querySelectorAll('input[name="imode"]').forEach(r=>r.onchange=()=>{
 $("#hwpSel").onchange=()=>goSlot(CFG.roles.hwp,+$("#hwpSel").value,"HWP → "+CFG.hwp[+$("#hwpSel").value].label);
 $("#cw1Sel").onchange=()=>{goSlot(CFG.roles.cw1,+$("#cw1Sel").value,"CU Wheel 1 → "+CFG.cw1[+$("#cw1Sel").value].label);$("#cw1Cur").textContent=CFG.cw1[+$("#cw1Sel").value].label;};
 $("#cw2Sel").onchange=()=>{goSlot(CFG.roles.cw2,+$("#cw2Sel").value,"CU Wheel 2 → "+CFG.cw2[+$("#cw2Sel").value].label);$("#cw2Cur").textContent=CFG.cw2[+$("#cw2Sel").value].label;};
-$("#lampAllOff").onclick=()=>{cmd("RLYALL,0").catch(()=>{});for(let r=0;r<NUM;r++)setRelay(r,false);};
+$("#lampAllOff").onclick=()=>{cmd("RLYALL,0").then(()=>{for(let r=0;r<NUM;r++)setRelay(r,false);}).catch(()=>{});};
 function goSlot(motor,slot,label){ if(!motor){logLine("nak","  ! role unassigned");return;} if(!requireConn())return;
   showBusy(motor-1,label,true); cmd("GOSLOT,"+motor+","+slot).catch(()=>hideBusy()); }   // twoPhase: homes first
 
@@ -686,7 +660,7 @@ function slotTable(sel,arr,key){
 
     // ---- teach controls ----
     const teach=tr.children[3];teach.style.whiteSpace="nowrap";
-    const need=()=>{ if(!motor){logLine("nak","  ! assign a motor to "+key+" first");return false;} if(!writer){logLine("nak","  ! not connected");return false;} return true; };
+    const need=()=>{ if(!motor){toast("Assign a motor to "+key+" first");logLine("nak","  ! assign a motor to "+key+" first");return false;} return requireConn(); };
     const jogBox=el("input");jogBox.type="number";jogBox.value=10;jogBox.style.width="56px";jogBox.title="jog step size";
     const home=el("button",null,"⌂");home.title="home this motor";home.onclick=()=>{if(need())cmd("HOME,"+motor).catch(()=>{});};
     const minus=el("button",null,"−");minus.title="jog negative";minus.onclick=()=>{if(need())cmd("MOVE,"+motor+","+(-(Math.abs(Math.round(+jogBox.value))||1))).catch(()=>{});};
