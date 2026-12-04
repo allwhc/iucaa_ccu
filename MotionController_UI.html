@@ -80,6 +80,14 @@
     background:var(--err);color:#fff;padding:10px 16px;border-radius:9px;font-size:13px;font-weight:600;
     box-shadow:0 6px 20px #0008;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s}
   #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  /* NOT CONNECTED overlay */
+  #disc{position:fixed;inset:0;background:#0a0e14ee;display:none;align-items:center;justify-content:center;z-index:55}
+  #disc.show{display:flex}
+  .disc-card{text-align:center;padding:34px 40px;border:1px solid var(--err);border-radius:16px;
+    background:var(--panel);box-shadow:0 10px 40px #000a;max-width:90vw}
+  .disc-icon{font-size:40px;color:var(--err);line-height:1}
+  .disc-title{font-size:26px;font-weight:800;letter-spacing:1px;color:var(--err);margin:10px 0 6px}
+  .disc-sub{font-size:13px;color:var(--mut);max-width:360px;margin:0 auto 14px}
   table.asg{border-collapse:collapse;width:100%;font-size:12px}
   table.asg th,table.asg td{border:1px solid var(--line);padding:4px 6px;text-align:left}
   table.asg th{background:var(--panel2);color:var(--mut)}
@@ -260,6 +268,16 @@
 </section>
 
 <div id="toast"></div>
+
+<div id="disc">
+  <div class="disc-card">
+    <div class="disc-icon">⚠</div>
+    <div class="disc-title">NOT CONNECTED</div>
+    <div class="disc-sub" id="discSub">The controller is not connected. Displayed values may be out of date.</div>
+    <button id="discConnect" class="primary" style="font-size:15px;padding:10px 22px;margin-top:6px">Connect to controller</button>
+    <div class="stat" id="discHint" style="margin-top:8px">Pick the Arduino COM port (USB or RS232 adapter).</div>
+  </div>
+</div>
 
 <div id="busy">
   <div class="spin"></div>
@@ -446,6 +464,18 @@ function setConnUI(state){ // "on" | "off" | "opening"
   txt.textContent = state==="on" ? "Connected" : state==="opening" ? "Verifying…" : "Disconnected";
   $("#btnConnect").disabled = (state!=="off");
   $("#btnDisconnect").disabled = (state==="off");
+  // Big centered overlay so the user is never fooled by stale values.
+  const disc=$("#disc");
+  if(state==="on"){ disc.classList.remove("show"); }
+  else {
+    $(".disc-title").textContent = state==="opening" ? "CONNECTING…" : "NOT CONNECTED";
+    $("#discSub").textContent = state==="opening"
+      ? "Verifying the controller is responding…"
+      : "The controller is not connected. Displayed values may be out of date — connect to load the live status.";
+    $("#discConnect").style.display = state==="opening" ? "none" : "";
+    $("#discHint").style.display     = state==="opening" ? "none" : "";
+    disc.classList.add("show");
+  }
 }
 let pollTimer=null;
 function startPolling(){stopPolling();pollTimer=setInterval(()=>{if(isConnected())cmd("STATALL",{retries:0,timeout:800}).catch(()=>{});},1000);}
@@ -588,7 +618,7 @@ $("#btnClear").onclick=()=>$("#log").innerHTML="";
 $("#btnSend").onclick=()=>{const v=$("#rawcmd").value.trim();if(v){cmd(v).catch(()=>{});$("#rawcmd").value="";}};
 $("#rawcmd").addEventListener("keydown",e=>{if(e.key==="Enter")$("#btnSend").click();});
 $("#btnSaveLog").onclick=()=>{const lines=[...$("#log").children].map(n=>n.textContent).join("\n");const st=new Date().toISOString().replace(/[:.]/g,"-");const b=new Blob([lines],{type:"text/plain"});const a=el("a");a.href=URL.createObjectURL(b);a.download="motioncontroller_"+st+".log";a.click();URL.revokeObjectURL(a.href);};
-$("#btnConnect").onclick=connect;$("#btnDisconnect").onclick=disconnect;
+$("#btnConnect").onclick=connect;$("#btnDisconnect").onclick=disconnect;$("#discConnect").onclick=connect;
 $("#btnEstop").onclick=()=>{hideBusy();cmd("ESTOP",{retries:3,timeout:1000}).catch(()=>{});};
 
 // ---------------- USER screen ----------------
@@ -738,6 +768,8 @@ $("#tabs").addEventListener("click",e=>{const t=e.target.closest(".tab");if(!t)r
 // ---------------- init ----------------
 if(!("serial"in navigator))$("#nosupport").style.display="block";
 buildMotorsTest();buildRelaysTest();buildAssign();rebuildUserScreen();refreshStats();
+clearDisplayedState();        // start with blank/unknown values, not fake ones
+setConnUI("off");             // show NOT CONNECTED overlay on load
 logLine("sys","Ready. Default screen = Common Control Unit. Define hardware in Assignment, test in Board Test.");
 </script>
 </body>
