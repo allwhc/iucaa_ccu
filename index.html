@@ -414,7 +414,7 @@ async function connect(){
 // Clear all displayed hardware state to "unknown", then re-query it from the board.
 // Called on connect, on Ping-relink, and whenever the board announces a reset (EVT,BOOT).
 function clearDisplayedState(){
-  for(let m=0;m<NUM;m++){ setStatus(m,{status:0,pos:0}); setSensors(m,[false,false,false]); }
+  for(let m=0;m<NUM;m++){ setStatus(m,{status:0,pos:0}); setSensors(m,[false,false,false]); setSpwr(m,null); }
   for(let r=0;r<NUM;r++) setRelay(r,false);
   const t=$("#ledState"); if(t) t.textContent="—";
 }
@@ -563,8 +563,12 @@ function buildMotorsTest(){
     q("[data-mode]").onchange=()=>cmd("MODE,"+id+","+q("[data-mode]").value).catch(()=>{});
     const mask=()=>{let b=0;if(q("[data-u0]").checked)b|=1;if(q("[data-u1]").checked)b|=2;if(q("[data-u2]").checked)b|=4;cmd("SENSMASK,"+id+","+b).catch(()=>{});};
     q("[data-u0]").onchange=mask;q("[data-u1]").onchange=mask;q("[data-u2]").onchange=mask;
-    let spwr=false;q("[data-spwr]").onclick=()=>{spwr=!spwr;cmd("SPWR,"+id+","+(spwr?1:0)).catch(()=>{});q("[data-spwr]").textContent="Sensor PWR: "+(spwr?"ON":"off");q("[data-spwr]").classList.toggle("ok",spwr);};
-    motorEls.push({c,q});
+    // Sensor PWR: driven by the board's reported state. Click sends command;
+    // the real state comes back via STAT (setSpwr), not an optimistic local toggle.
+    q("[data-spwr]").onclick=()=>{ const want=!(motorEls[m].spwr===true);
+      cmd("SPWR,"+id+","+(want?1:0)).then(()=>setSpwr(m,want)).catch(()=>{}); };
+    motorEls.push({c,q,spwr:null});
+    setSpwr(m,null);   // unknown until the board reports
   }
 }
 const livePos=[0,0,0,0,0,0];   // last known step position per motor (0-based index)
@@ -579,6 +583,14 @@ function setStatus(m,o){
   if(o.pos!=null)q("[data-pos-v]").textContent=o.pos;
   if(o.speed!=null&&document.activeElement!==q("[data-speed]"))q("[data-speed]").value=o.speed;
   if(o.mode!=null&&document.activeElement!==q("[data-mode]"))q("[data-mode]").value=o.mode;
+  if(o.spwr!=null) setSpwr(m,o.spwr);     // reflect the board's real sensor-power state
+}
+// on = true/false/null(unknown). Button text + colour reflect the BOARD's state.
+function setSpwr(m,on){
+  const E=motorEls[m];if(!E)return; E.spwr=on;
+  const b=E.q("[data-spwr]"); if(!b)return;
+  b.textContent="Sensor PWR: "+(on===true?"ON":on===false?"off":"—");
+  b.classList.toggle("ok",on===true);
 }
 function setSensors(m,arr){const E=motorEls[m];if(!E)return;arr.forEach((t,i)=>E.q("[data-s"+i+"]").classList.toggle("trig",t));}
 function flash(m,txt){const E=motorEls[m];if(!E)return;const s=E.q("[data-stat]"),o=s.textContent;s.textContent=txt;setTimeout(()=>{if(s.textContent===txt)s.textContent=o;},1200);}
