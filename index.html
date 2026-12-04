@@ -335,7 +335,7 @@ function handleLine(line){
   const v=verify(line);
   if(!v.ok){logLine("nak","« [BAD CRC] "+line);return;}
   lastRxMs=performance.now();            // proof the board is alive
-  if(!linkUp) markLinkUp();              // first valid frame after (re)connect
+  if(!linkUp) onFirstFrameRelink();      // first valid frame after (re)connect: relink + ensure polling
   const p=v.body.split(","),kind=p[0];
   if(kind==="ACK"||kind==="NAK"||kind==="DATA"){
     const s=parseInt(p[1],10),rec=pending.get(s);
@@ -358,6 +358,7 @@ function applyData(p){
 }
 function applyEvent(p){
   const type=p[0];
+  if(type==="BOOT"){ logLine("evt","⟳ board reset detected — re-syncing state"); toast("Controller reset — re-syncing"); hideBusy(); resyncState(); return; }
   if(type==="SENS"){const m=+p[1]-1;setSensors(m,[p[2]==="1",p[3]==="1",p[4]==="1"]);}
   else if(type==="LIMIT"){const m=+p[1]-1;flash(m,"LIMIT!");setStatus(m,{status:4});moveDone(m,"LIMIT");}
   else if(type==="HOMED"){const m=+p[1]-1;flash(m,"homed");setStatus(m,{status:1,homed:true,pos:0});moveDone(m,"HOMED");}
@@ -386,10 +387,28 @@ async function connect(){
       await closePort(); setConnUI("off"); return;
     }
     markLinkUp();                            // confirmed alive
-    await cmd("ID").catch(()=>{}); await cmd("LED").catch(()=>{});
-    await cmd("STATALL").catch(()=>{}); for(let m=1;m<=NUM;m++) await cmd("SENS,"+m).catch(()=>{});
+    await cmd("ID").catch(()=>{});
+    await resyncState();                     // pull real state from the board
     startPolling(); startWatchdog();
   }catch(e){ logLine("nak","connect failed: "+e.message); await closePort(); setConnUI("off"); }
+}
+
+// Clear all displayed hardware state to "unknown", then re-query it from the board.
+// Called on connect, on Ping-relink, and whenever the board announces a reset (EVT,BOOT).
+function clearDisplayedState(){
+  for(let m=0;m<NUM;m++){ setStatus(m,{status:0,pos:0}); setSensors(m,[false,false,false]); }
+  for(let r=0;r<NUM;r++) setRelay(r,false);
+  const t=$("#ledState"); if(t) t.textContent="—";
+}
+let resyncing=false;
+async function resyncState(){
+  if(resyncing) return; resyncing=true;
+  try{
+    clearDisplayedState();                   // drop any stale values first
+    await cmd("LED").catch(()=>{});
+    await cmd("STATALL").catch(()=>{});       // refreshes motors + relays + LED
+    for(let m=1;m<=NUM;m++) await cmd("SENS,"+m).catch(()=>{});
+  } finally { resyncing=false; }
 }
 async function readLoop(){
   try{
@@ -408,6 +427,9 @@ async function disconnect(){ stopPolling(); stopWatchdog(); linkUp=false; await 
 
 // --- connection-state transitions ---
 function markLinkUp(){ linkUp=true; lastRxMs=performance.now(); setConnUI("on"); }
+// Called from handleLine on the FIRST valid frame after a relink (e.g. the board's
+// own EVT,BOOT after a reset). Ensure polling/watchdog run; BOOT handler does the resync.
+function onFirstFrameRelink(){ markLinkUp(); if(!pollTimer) startPolling(); if(!wdTimer) startWatchdog(); }
 function onLinkLost(reason){
   if(!writer && !linkUp) { setConnUI("off"); return; }
   linkUp=false; stopPolling(); stopWatchdog();
@@ -552,7 +574,7 @@ $("#btnPing").onclick=async()=>{
   const t0=performance.now();
   try{ await send("PING",{retries:1,timeout:1200,allowWhenDown:true});   // works even if link was marked down
     const ms=Math.round(performance.now()-t0);
-    if(!linkUp){ markLinkUp(); startPolling(); startWatchdog(); }          // ping re-established the link
+    if(!linkUp){ markLinkUp(); resyncState(); startPolling(); startWatchdog(); }   // ping re-established the link -> re-sync real state
     $("#pingRes").textContent="OK · "+ms+" ms";$("#pingRes").className="stat pingok";$("#aliveTxt").textContent="Arduino responding ("+ms+" ms).";}
   catch(e){$("#pingRes").textContent="no reply";$("#pingRes").className="stat pingbad";$("#aliveTxt").textContent="No ACK — check port/baud/wiring/firmware.";}};
 const ledCmd=(v,l)=>{if(!requireConn())return;cmd("LED,"+v).then(()=>{$("#ledState").textContent=l;}).catch(()=>{});};

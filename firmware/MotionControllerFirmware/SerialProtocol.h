@@ -169,7 +169,7 @@ private:
     if(!strcmp(cmd,"POS")){ if(midx(tok(p),m)){ ack(); data(String("POS,")+(m+1)+","+M->position(m)); }else nak(F("MOTOR")); return;}
     if(!strcmp(cmd,"SENS")){ if(midx(tok(p),m)){ uint8_t b=M->sensorBits(m); ack(); data(String("SENS,")+(m+1)+","+((b&USE_L1)?1:0)+","+((b&USE_L2)?1:0)+","+((b&USE_HOME)?1:0)); }else nak(F("MOTOR")); return;}
     if(!strcmp(cmd,"STAT")){ if(midx(tok(p),m)){ ack(); statLine(m);}else nak(F("MOTOR")); return;}
-    if(!strcmp(cmd,"STATALL")){ ack(); for(uint8_t i=0;i<NUM_MOTORS;i++) statLine(i); data(String("RLY,")+R->bits()); return;}
+    if(!strcmp(cmd,"STATALL")){ ack(); for(uint8_t i=0;i<NUM_MOTORS;i++) statLine(i); data(String("RLY,")+R->bits()); data(String("LED,")+getLedMode()); return;}
     if(!strcmp(cmd,"SAVE")){ Storage::save(*C); ack(); return;}
     if(!strcmp(cmd,"LOAD")){ Storage::load(*C); ack(); return;}
     if(!strcmp(cmd,"DEFAULTS")){ Storage::loadDefaults(*C); Storage::save(*C); ack(); return;}
