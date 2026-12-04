@@ -50,6 +50,7 @@ struct MotorState {
 };
 
 #define NUM_SLOTS 8                 // named positions per motor (filters/HWP angles)
+#define LAMP_NAME_LEN 16            // max chars (incl. NUL) per lamp name
 
 // System-wide persisted config
 struct SystemConfig {
@@ -59,6 +60,7 @@ struct SystemConfig {
   bool     autoHomeOnBoot;
   MotorConfig motor[NUM_MOTORS];
   int32_t  slotOffset[NUM_MOTORS][NUM_SLOTS];  // step offset from Home per slot
+  char     lampName[NUM_MOTORS][LAMP_NAME_LEN]; // operator names for the 6 relays/lamps
 };
 
-#define CONFIG_MAGIC  0x574C5032UL   // 'WLP2' (bumped: added slotOffset[][])
+#define CONFIG_MAGIC  0x574C5033UL   // 'WLP3' (bumped: added lampName[][])

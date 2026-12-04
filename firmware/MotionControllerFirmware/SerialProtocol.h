@@ -42,6 +42,9 @@
     INVERT,<m>,<0|1>     direction inversion
     LIMPOL,<m>,<0|1>     limit active-low
     RLY,<r>,<0|1>        relay (r=1..6)
+    SETLAMP,<r>,<name>   store lamp name in EEPROM (name = rest of line, <=15 chars)
+    GETLAMP,<r>          -> DATA,<seq>,LAMP,<r>,<name>
+    GETLAMPS             -> one DATA,LAMP line per relay
     RLYALL,<0|1>         all relays
     POS,<m> / SENS,<m> / STAT,<m> / STATALL   queries
     SAVE / LOAD / DEFAULTS                     EEPROM persistence
@@ -165,6 +168,9 @@ private:
     if(!strcmp(cmd,"INVERT")){ char* a=(midx(tok(p),m))?tok(p):nullptr; if(a){C->motor[m].directionInverted=atol(a)!=0;ack();}else nak(F("ARG")); return;}
     if(!strcmp(cmd,"LIMPOL")){ char* a=(midx(tok(p),m))?tok(p):nullptr; if(a){C->motor[m].limitActiveLow=atol(a)!=0;ack();}else nak(F("ARG")); return;}
     if(!strcmp(cmd,"RLY")){ char* rt=tok(p); char* a=tok(p); if(rt&&a){long r=atol(rt); if(r>=1&&r<=NUM_MOTORS){R->set((uint8_t)(r-1),atol(a)!=0);ack();}else nak(F("MOTOR"));}else nak(F("ARG")); return;}
+    if(!strcmp(cmd,"SETLAMP")){ char* rt=tok(p); char* nm=p; /* rest of line = name */ if(rt&&nm&&*nm){ long r=atol(rt); if(r>=1&&r<=NUM_MOTORS){ strncpy(C->lampName[r-1],nm,LAMP_NAME_LEN-1); C->lampName[r-1][LAMP_NAME_LEN-1]=0; ack(); } else nak(F("MOTOR")); } else nak(F("ARG")); return;}
+    if(!strcmp(cmd,"GETLAMP")){ char* rt=tok(p); if(rt){ long r=atol(rt); if(r>=1&&r<=NUM_MOTORS){ ack(); data(String("LAMP,")+r+","+C->lampName[r-1]); } else nak(F("MOTOR")); } else nak(F("ARG")); return;}
+    if(!strcmp(cmd,"GETLAMPS")){ ack(); for(uint8_t r=0;r<NUM_MOTORS;r++) data(String("LAMP,")+(r+1)+","+C->lampName[r]); return;}
     if(!strcmp(cmd,"RLYALL")){ char* a=tok(p); if(a){bool on=atol(a)!=0; for(uint8_t r=0;r<NUM_MOTORS;r++)R->set(r,on); ack();}else nak(F("ARG")); return;}
     if(!strcmp(cmd,"POS")){ if(midx(tok(p),m)){ ack(); data(String("POS,")+(m+1)+","+M->position(m)); }else nak(F("MOTOR")); return;}
     if(!strcmp(cmd,"SENS")){ if(midx(tok(p),m)){ uint8_t b=M->sensorBits(m); ack(); data(String("SENS,")+(m+1)+","+((b&USE_L1)?1:0)+","+((b&USE_L2)?1:0)+","+((b&USE_HOME)?1:0)); }else nak(F("MOTOR")); return;}

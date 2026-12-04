@@ -308,6 +308,17 @@ const DEFAULT_CFG={
 let CFG=loadCfg();
 function loadCfg(){ try{const s=localStorage.getItem("walop_cfg");if(s)return Object.assign(JSON.parse(JSON.stringify(DEFAULT_CFG)),JSON.parse(s));}catch(e){} return JSON.parse(JSON.stringify(DEFAULT_CFG)); }
 function saveCfg(){ localStorage.setItem("walop_cfg",JSON.stringify(CFG)); const t=$("#asgSaved"); if(t){t.textContent="saved "+new Date().toLocaleTimeString();} rebuildUserScreen(); }
+// Lamp names are stored on the BOARD (EEPROM). Refresh all displays that show them,
+// and cache to localStorage, without pushing back to the board (avoids echo loops).
+function applyLampNames(){
+  localStorage.setItem("walop_cfg",JSON.stringify(CFG));
+  if(typeof buildRelaysTest==="function") buildRelaysTest();
+  if(typeof rebuildUserScreen==="function") rebuildUserScreen();
+  // refresh the Assignment lamp-name inputs if present (don't clobber the one being edited)
+  document.querySelectorAll('#lampTbl tbody input').forEach((inp,r)=>{
+    if(document.activeElement!==inp && CFG.lamps[r]!=null) inp.value=CFG.lamps[r];
+  });
+}
 
 // ---------------- serial transport + protocol ----------------
 let port=null,reader=null,writer=null,keepReading=false,rxbuf="",seq=1;
@@ -373,6 +384,8 @@ function applyData(p){
   else if(p[0]==="POS"){setStatus(+p[1]-1,{pos:+p[2]});}
   else if(p[0]==="RLY"){const b=+p[1];for(let r=0;r<NUM;r++)setRelay(r,!!(b&(1<<r)));}
   else if(p[0]==="LED"){const t=$("#ledState");if(t)t.textContent=["off","ON (steady)","blinking"][+p[1]]||"?";}
+  else if(p[0]==="LAMP"){ const r=+p[1]-1; const name=p.slice(2).join(","); // name may contain commas
+      if(r>=0&&r<NUM){ CFG.lamps[r]=name; applyLampNames(); } }
 }
 function applyEvent(p){
   const type=p[0];
@@ -423,6 +436,7 @@ async function resyncState(){
   if(resyncing) return; resyncing=true;
   try{
     clearDisplayedState();                   // drop any stale values first
+    await cmd("GETLAMPS").catch(()=>{});      // lamp names live in board EEPROM
     await cmd("LED").catch(()=>{});
     await cmd("STATALL").catch(()=>{});       // refreshes motors + relays + LED
     for(let m=1;m<=NUM;m++) await cmd("SENS,"+m).catch(()=>{});
@@ -708,9 +722,22 @@ function buildAssign(){
   const lt=$("#lampTbl tbody");lt.innerHTML="";const ard=["D7","D6","D5","D4","D3","D2"];
   for(let r=0;r<NUM;r++){
     const tr=el("tr");tr.innerHTML=`<td>RLY${r+1}${r===5?" (LED)":""}</td><td>${ard[r]}</td><td></td>`;
-    const inp=el("input");inp.value=CFG.lamps[r]||"";inp.oninput=()=>{CFG.lamps[r]=inp.value;saveCfg();buildRelaysTest();};
+    const inp=el("input");inp.maxLength=15;inp.value=CFG.lamps[r]||"";inp.title="stored in board EEPROM (max 15 chars)";
+    inp.oninput=()=>{CFG.lamps[r]=inp.value;localStorage.setItem("walop_cfg",JSON.stringify(CFG));buildRelaysTest();rebuildUserScreen();};
+    inp.onchange=()=>{ // commit -> write to board EEPROM
+      if(isConnected()) cmd("SETLAMP,"+(r+1)+","+inp.value).then(()=>cmd("SAVE")).then(()=>{$("#asgSaved").textContent="lamp names saved to board "+new Date().toLocaleTimeString();}).catch(()=>{});
+      else toast("Connect to save lamp names to the board (kept locally for now)");
+    };
     tr.children[2].appendChild(inp);lt.appendChild(tr);
   }
+  // explicit "push all names" button
+  const foot=el("tr");const td=el("td");td.colSpan=3;
+  const push=el("button","ok","Save all lamp names → EEPROM");
+  push.onclick=async()=>{ if(!isConnected()){toast("Connect first");return;}
+    for(let r=0;r<NUM;r++) await cmd("SETLAMP,"+(r+1)+","+(CFG.lamps[r]||"")).catch(()=>{});
+    await cmd("SAVE").catch(()=>{}); $("#asgSaved").textContent="all lamp names saved to board "+new Date().toLocaleTimeString();
+    logLine("sys","— lamp names written to EEPROM —"); };
+  td.appendChild(push);foot.appendChild(td);lt.appendChild(foot);
 }
 function slotTable(sel,arr,key){
   const tb=$(sel+" tbody");tb.innerHTML="";

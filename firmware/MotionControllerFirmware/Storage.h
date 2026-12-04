@@ -26,6 +26,12 @@ namespace Storage {
       mc.stepsPerRev         = 0;
       for (uint8_t s = 0; s < NUM_SLOTS; s++) c.slotOffset[m][s] = 0;
     }
+    static const char* defLamp[NUM_MOTORS] =
+      { "zinc", "neon", "helium", "copper", "halogen", "led" };
+    for (uint8_t m = 0; m < NUM_MOTORS; m++) {
+      strncpy(c.lampName[m], defLamp[m], LAMP_NAME_LEN - 1);
+      c.lampName[m][LAMP_NAME_LEN - 1] = '\0';
+    }
   }
 
   inline void save(const SystemConfig& c) {
